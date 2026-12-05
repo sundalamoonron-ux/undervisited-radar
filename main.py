@@ -4,9 +4,12 @@
 
 Reads one snapshot, {"snapshot_date": ..., "games": [...]}, and writes
 {"ranked": [...]}: at most 10 ids of eligible games (total visits under
-25,000), likeliest breakout first. Input/output paths come from argv;
-with a single path the answer goes to stdout; with none it reads stdin
-and writes stdout.
+25,000), likeliest breakout first. The grader runs `python3 main.py`
+with no arguments and mounts one case at /input/<id>.in; the answer is
+written to /output/<id>.out (stdin is closed and stdout is not read, so
+the program finds its input in /input itself). With explicit paths the
+answer goes to the given file; with none it reads stdin and writes
+stdout, for local testing.
 
 Forecasting idea
 ----------------
@@ -18,7 +21,10 @@ bring. For every eligible game I estimate:
   ignores a single lucky day (spikes fade, medians do not);
 * a daily log-growth rate -- the Theil-Sen slope of log(daily + 1) over
   the days with visits, clipped to [-0.1, 0.2] so a fresh launch cannot
-  extrapolate to fantasy numbers;
+  extrapolate to fantasy numbers; the slope is the smaller of the 14-day
+  and the 7-day slopes, and it is halved in weight when the last three
+  days collapsed against the three before, because a spike that fades
+  or a launch already cooling must not be extrapolated for 30 days;
 * a decaying future -- growth on day t is multiplied by 0.98**t, so the
   projected daily visits saturate instead of compounding forever.
 
@@ -46,6 +52,7 @@ only, no network, no randomness.
 
 import json
 import math
+import os
 import sys
 
 ELIGIBLE_MAX = 25000
@@ -110,8 +117,23 @@ def forecast_total(game):
         slope = theil_sen_slope(active, [logs[i] for i in active])
     else:
         slope = 0.0
+    # Two guards against stale growth. A spike that fades, or a launch
+    # already cooling, shows first in the last 7 days, so the slope is
+    # the smaller of the 14-day and the 7-day Theil-Sen slopes. And a
+    # collapse in the last three days versus the three before halves
+    # the slope's weight: growth that already ended must not be
+    # extrapolated for another 30 days.
+    recent = [i for i, v in enumerate(daily[-7:]) if v > 0]
+    if len(recent) >= 2:
+        recent_logs = [math.log(v + 1.0) for v in daily[-7:]]
+        slope_recent = theil_sen_slope(recent, [recent_logs[i] for i in recent])
+        slope = min(slope, slope_recent)
     slope = max(SLOPE_LO, min(SLOPE_HI, slope))
     if slope > 0.0:
+        last3 = sum(daily[-3:])
+        prev3 = sum(daily[-6:-3]) if len(daily) >= 6 else last3
+        momentum = (last3 + 1.0) / (prev3 + 1.0)
+        slope *= 0.5 + 0.5 * min(1.0, max(0.0, momentum))
         # Staying power stretches positive growth, never negative growth.
         slope *= 1.0 + 0.5 * retention_boost(game)
         slope = min(SLOPE_HI, slope)
@@ -192,15 +214,51 @@ def read_json(path):
         return None
 
 
+def discover_case():
+    """Find the mounted snapshot: the grader runs `python3 main.py` with
+    no arguments and mounts exactly one case at $MAKEFUN_INPUT_DIR/<id>.in
+    (the literal /input in the container); the answer goes to
+    $MAKEFUN_OUTPUT_DIR/<id>.out. Returns (input_path, output_path)."""
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        names = sorted(os.listdir(input_dir))
+    except Exception:
+        return None
+    inputs = [n for n in names if n.endswith(".in")]
+    if not inputs:
+        return None
+    stem = inputs[0][:-3]
+    return os.path.join(input_dir, inputs[0]), os.path.join(output_dir, stem + ".out")
+
+
+def write_answer(path, data):
+    text = json.dumps(solve(data) if data is not None else {"ranked": []}) + "\n"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except Exception:
+        pass
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        # The grader reads /output as another user: the file must be
+        # world-readable by the time the program exits.
+        os.chmod(path, 0o644)
+    except Exception:
+        pass
+
+
 def main(argv):
     if len(argv) >= 3:
-        data = read_json(argv[1])
-        with open(argv[2], "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(solve(data) if data is not None else {"ranked": []}) + "\n")
+        write_answer(argv[2], read_json(argv[1]))
         return 0
     if len(argv) == 2:
         data = read_json(argv[1])
         sys.stdout.write(json.dumps(solve(data) if data is not None else {"ranked": []}) + "\n")
+        return 0
+    case = discover_case()
+    if case is not None:
+        write_answer(case[1], read_json(case[0]))
         return 0
     try:
         data = json.load(sys.stdin)
